@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2011-2025 VMware, Inc. or its affiliates, All Rights Reserved.
+ * Copyright (c) 2011-2022 VMware, Inc. or its affiliates, All Rights Reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -17,43 +17,41 @@ package reactor.netty.http.server;
 
 import java.net.SocketAddress;
 import java.time.Duration;
-import java.time.ZonedDateTime;
 import java.util.Optional;
 import java.util.Queue;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BiFunction;
 import java.util.function.BiPredicate;
 
 import io.netty.channel.ChannelDuplexHandler;
+import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelFutureListener;
+import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelPipeline;
 import io.netty.channel.ChannelPromise;
 import io.netty.handler.codec.DecoderResult;
 import io.netty.handler.codec.DecoderResultProvider;
-import io.netty.handler.codec.http.DefaultFullHttpResponse;
-import io.netty.handler.codec.http.DefaultHttpContent;
-import io.netty.handler.codec.http.DefaultHttpResponse;
-import io.netty.handler.codec.http.DefaultLastHttpContent;
 import io.netty.handler.codec.http.HttpHeaderNames;
-import io.netty.handler.codec.http.HttpObject;
 import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpResponse;
 import io.netty.handler.codec.http.HttpResponseStatus;
+import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.HttpStatusClass;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.handler.codec.http.cookie.ServerCookieDecoder;
 import io.netty.handler.codec.http.cookie.ServerCookieEncoder;
 import io.netty.handler.ssl.SslHandler;
+import io.netty.handler.timeout.IdleState;
+import io.netty.handler.timeout.IdleStateEvent;
+import io.netty.handler.timeout.IdleStateHandler;
 import io.netty.util.ReferenceCountUtil;
 import reactor.core.Exceptions;
 import reactor.core.publisher.Mono;
 import reactor.netty.Connection;
 import reactor.netty.ConnectionObserver;
-import reactor.netty.ReactorNetty;
-import reactor.netty.channel.ChannelOperations;
-import reactor.netty.http.logging.HttpMessageArgProviderFactory;
-import reactor.netty.http.logging.HttpMessageLogFactory;
-import reactor.netty.http.server.compression.HttpCompressionOptionsSpec;
+import reactor.netty.NettyPipeline;
 import reactor.util.annotation.Nullable;
 import reactor.util.concurrent.Queues;
 
@@ -61,37 +59,30 @@ import static io.netty.handler.codec.http.HttpUtil.isContentLengthSet;
 import static io.netty.handler.codec.http.HttpUtil.isKeepAlive;
 import static io.netty.handler.codec.http.HttpUtil.isTransferEncodingChunked;
 import static io.netty.handler.codec.http.HttpUtil.setKeepAlive;
-import static io.netty.handler.codec.http.LastHttpContent.EMPTY_LAST_CONTENT;
 import static reactor.netty.ReactorNetty.format;
+import static reactor.netty.ReactorNetty.toPrettyHexDump;
 
 /**
  * Replace {@link io.netty.handler.codec.http.HttpServerKeepAliveHandler} with extra
  * handler management.
  */
-final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable {
+final class HttpTrafficHandler extends ChannelDuplexHandler
+        implements Runnable, ChannelFutureListener {
 
     static final String MULTIPART_PREFIX = "multipart";
 
     static final HttpVersion H2 = HttpVersion.valueOf("HTTP/2.0");
 
-    static final boolean LAST_FLUSH_WHEN_NO_READ = Boolean.parseBoolean(
-            System.getProperty("reactor.netty.http.server.lastFlushWhenNoRead", "false"));
-
     final BiPredicate<HttpServerRequest, HttpServerResponse>      compress;
-    final HttpCompressionOptionsSpec                              compressionOptions;
     final ServerCookieDecoder                                     cookieDecoder;
     final ServerCookieEncoder                                     cookieEncoder;
     final HttpServerFormDecoderProvider                           formDecoderProvider;
     final BiFunction<ConnectionInfo, HttpRequest, ConnectionInfo> forwardedHeaderHandler;
-    final HttpMessageLogFactory                                   httpMessageLogFactory;
     final Duration                                                idleTimeout;
     final ConnectionObserver                                      listener;
     final BiFunction<? super Mono<Void>, ? super Connection, ? extends Mono<Void>>
             mapHandle;
     final int                                                     maxKeepAliveRequests;
-    final Duration                                                readTimeout;
-    final Duration                                                requestTimeout;
-    final boolean                                                 validateHeaders;
 
     ChannelHandlerContext ctx;
 
@@ -108,39 +99,25 @@ final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable 
 
     Boolean secure;
 
-    boolean read;
-    boolean needsFlush;
-    boolean finalizingResponse;
-
     HttpTrafficHandler(
             @Nullable BiPredicate<HttpServerRequest, HttpServerResponse> compress,
-            @Nullable HttpCompressionOptionsSpec compressionOptions,
             ServerCookieDecoder decoder,
             ServerCookieEncoder encoder,
             HttpServerFormDecoderProvider formDecoderProvider,
             @Nullable BiFunction<ConnectionInfo, HttpRequest, ConnectionInfo> forwardedHeaderHandler,
-            HttpMessageLogFactory httpMessageLogFactory,
             @Nullable Duration idleTimeout,
             ConnectionObserver listener,
             @Nullable BiFunction<? super Mono<Void>, ? super Connection, ? extends Mono<Void>> mapHandle,
-            int maxKeepAliveRequests,
-            @Nullable Duration readTimeout,
-            @Nullable Duration requestTimeout,
-            boolean validateHeaders) {
+            int maxKeepAliveRequests) {
         this.listener = listener;
         this.formDecoderProvider = formDecoderProvider;
         this.forwardedHeaderHandler = forwardedHeaderHandler;
         this.compress = compress;
-        this.compressionOptions = compressionOptions;
         this.cookieEncoder = encoder;
         this.cookieDecoder = decoder;
-        this.httpMessageLogFactory = httpMessageLogFactory;
         this.idleTimeout = idleTimeout;
         this.mapHandle = mapHandle;
         this.maxKeepAliveRequests = maxKeepAliveRequests;
-        this.readTimeout = readTimeout;
-        this.requestTimeout = requestTimeout;
-        this.validateHeaders = validateHeaders;
     }
 
     @Override
@@ -162,7 +139,6 @@ final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable 
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
-        read = true;
         if (secure == null) {
             secure = ctx.channel().pipeline().get(SslHandler.class) != null;
         }
@@ -173,26 +149,20 @@ final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable 
         }
         // read message and track if it was keepAlive
         if (msg instanceof HttpRequest) {
-            finalizingResponse = false;
-
-            if (idleTimeout != null) {
-                IdleTimeoutHandler.removeIdleTimeoutHandler(ctx.pipeline());
-            }
+            IdleTimeoutHandler.removeIdleTimeoutHandler(ctx.pipeline());
 
             final HttpRequest request = (HttpRequest) msg;
 
             if (H2.equals(request.protocolVersion())) {
-                IllegalStateException e = new IllegalStateException(
-                        "Unexpected request [" + request.method() + " " + request.uri() + " HTTP/2.0]");
-                request.setDecoderResult(DecoderResult.failure(e.getCause() != null ? e.getCause() : e));
-                sendDecodingFailures(e, msg, validateHeaders);
+                sendDecodingFailures(new IllegalStateException(
+                        "Unexpected request [" + request.method() + " " + request.uri() + " HTTP/2.0]"), msg);
                 return;
             }
 
             if (persistentConnection) {
                 pendingResponses += 1;
                 if (HttpServerOperations.log.isDebugEnabled()) {
-                    HttpServerOperations.log.debug(format(ctx.channel(), "Increasing pending responses count: {}"),
+                    HttpServerOperations.log.debug(format(ctx.channel(), "Increasing pending responses, now {}"),
                             pendingResponses);
                 }
                 persistentConnection = isKeepAlive(request);
@@ -208,62 +178,42 @@ final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable 
             if (pendingResponses > 1) {
                 if (HttpServerOperations.log.isDebugEnabled()) {
                     HttpServerOperations.log.debug(format(ctx.channel(), "Buffering pipelined HTTP request, " +
-                                    "pending responses count: {}, queue: {}"),
+                                    "pending response count: {}, queue: {}"),
                             pendingResponses,
                             pipelined != null ? pipelined.size() : 0);
                 }
                 overflow = true;
-                doPipeline(ctx, new HttpRequestHolder(request));
+                doPipeline(ctx, msg);
                 return;
             }
             else {
                 overflow = false;
 
-                if (LAST_FLUSH_WHEN_NO_READ) {
-                    ChannelOperations<?, ?> ops = ChannelOperations.get(ctx.channel());
-                    if (ops instanceof HttpServerOperations) {
-                        if (HttpServerOperations.log.isDebugEnabled()) {
-                            HttpServerOperations.log.debug(format(ctx.channel(), "Last HTTP packet was sent, terminating the channel"));
-                        }
-                        ((HttpServerOperations) ops).terminateInternal();
-                    }
-                }
-
-                if (handleDecodingFailures(request.decoderResult(), msg, validateHeaders)) {
+                DecoderResult decoderResult = request.decoderResult();
+                if (decoderResult.isFailure()) {
+                    sendDecodingFailures(decoderResult.cause(), msg);
                     return;
                 }
 
                 HttpServerOperations ops;
-                ZonedDateTime timestamp = ZonedDateTime.now(ReactorNetty.ZONE_ID_SYSTEM);
-                ConnectionInfo connectionInfo = null;
                 try {
-                    connectionInfo = ConnectionInfo.from(
-                            request,
-                            secure,
-                            ctx.channel().localAddress(),
-                            remoteAddress,
-                            forwardedHeaderHandler);
                     ops = new HttpServerOperations(Connection.from(ctx.channel()),
                             listener,
                             request,
-                            compressionOptions,
                             compress,
-                            connectionInfo,
+                            ConnectionInfo.from(ctx.channel(),
+                                    request,
+                                    secure,
+                                    remoteAddress,
+                                    forwardedHeaderHandler),
                             cookieDecoder,
                             cookieEncoder,
                             formDecoderProvider,
-                            httpMessageLogFactory,
-                            false,
                             mapHandle,
-                            readTimeout,
-                            requestTimeout,
-                            secure,
-                            timestamp,
-                            validateHeaders);
+                            secure);
                 }
                 catch (RuntimeException e) {
-                    request.setDecoderResult(DecoderResult.failure(e.getCause() != null ? e.getCause() : e));
-                    sendDecodingFailures(e, msg, timestamp, connectionInfo, validateHeaders);
+                    sendDecodingFailures(e, msg);
                     return;
                 }
                 ops.bind();
@@ -275,27 +225,19 @@ final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable 
             }
         }
         else if (persistentConnection && pendingResponses == 0) {
-            if (msg == EMPTY_LAST_CONTENT) {
-                ctx.fireChannelRead(msg);
-            }
-            else if (msg.getClass() == DefaultLastHttpContent.class) {
-                if (handleDecodingFailures(((DefaultLastHttpContent) msg).decoderResult(), msg, validateHeaders)) {
+            if (msg instanceof LastHttpContent) {
+                DecoderResult decoderResult = ((LastHttpContent) msg).decoderResult();
+                if (decoderResult.isFailure()) {
+                    sendDecodingFailures(decoderResult.cause(), msg);
                     return;
                 }
-                ctx.fireChannelRead(msg);
-            }
-            else if (msg instanceof LastHttpContent) {
-                if (handleDecodingFailures(((LastHttpContent) msg).decoderResult(), msg, validateHeaders)) {
-                    return;
-                }
+
                 ctx.fireChannelRead(msg);
             }
             else {
                 if (HttpServerOperations.log.isDebugEnabled()) {
-                    HttpServerOperations.log.debug(
-                            format(ctx.channel(), "Dropped HTTP content, since response has been sent already: {}"),
-                            msg instanceof HttpObject ?
-                                    httpMessageLogFactory.debug(HttpMessageArgProviderFactory.create(msg)) : msg);
+                    HttpServerOperations.log.debug(format(ctx.channel(), "Dropped HTTP content, " +
+                            "since response has been sent already: {}"), msg);
                 }
                 ReferenceCountUtil.release(msg);
             }
@@ -305,7 +247,7 @@ final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable 
         else if (overflow) {
             if (HttpServerOperations.log.isDebugEnabled()) {
                 HttpServerOperations.log.debug(format(ctx.channel(), "Buffering pipelined HTTP content, " +
-                                "pending responses count: {}, queue: {}"),
+                                "pending response count: {}, pending pipeline:{}"),
                         pendingResponses,
                         pipelined != null ? pipelined.size() : 0);
             }
@@ -313,62 +255,20 @@ final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable 
             return;
         }
 
-        if (msg instanceof DecoderResultProvider &&
-                handleDecodingFailures(((DecoderResultProvider) msg).decoderResult(), msg, validateHeaders)) {
-            return;
+        if (msg instanceof DecoderResultProvider) {
+            DecoderResult decoderResult = ((DecoderResultProvider) msg).decoderResult();
+            if (decoderResult.isFailure()) {
+                sendDecodingFailures(decoderResult.cause(), msg);
+                return;
+            }
         }
 
         ctx.fireChannelRead(msg);
     }
 
-    @Override
-    public void channelReadComplete(ChannelHandlerContext ctx) {
-        endReadAndFlush();
-        ctx.fireChannelReadComplete();
-    }
-
-    void endReadAndFlush() {
-        if (read) {
-            read = false;
-            if (LAST_FLUSH_WHEN_NO_READ && needsFlush) {
-                needsFlush = false;
-                ctx.flush();
-            }
-        }
-    }
-
-    @Override
-    public void flush(ChannelHandlerContext ctx) {
-        if (LAST_FLUSH_WHEN_NO_READ && finalizingResponse) {
-            if (needsFlush || !ctx.channel().isWritable()) {
-                needsFlush = false;
-                ctx.flush();
-            }
-            else {
-                needsFlush = true;
-            }
-        }
-        else {
-            ctx.flush();
-        }
-    }
-
-    boolean handleDecodingFailures(DecoderResult decoderResult, Object msg, boolean validateHeaders) {
-        if (decoderResult.isFailure()) {
-            sendDecodingFailures(decoderResult.cause(), msg, validateHeaders);
-            return true;
-        }
-        return false;
-    }
-
-    void sendDecodingFailures(Throwable t, Object msg, boolean validateHeaders) {
-        sendDecodingFailures(t, msg, null, null, validateHeaders);
-    }
-
-    void sendDecodingFailures(Throwable t, Object msg, @Nullable ZonedDateTime timestamp, @Nullable ConnectionInfo connectionInfo, boolean validateHeaders) {
+    void sendDecodingFailures(Throwable t, Object msg) {
         persistentConnection = false;
-        HttpServerOperations.sendDecodingFailures(ctx, listener, secure, t, msg, httpMessageLogFactory, timestamp, connectionInfo,
-                remoteAddress, validateHeaders);
+        HttpServerOperations.sendDecodingFailures(ctx, listener, secure, t, msg);
     }
 
     void doPipeline(ChannelHandlerContext ctx, Object msg) {
@@ -384,28 +284,8 @@ final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable 
     @Override
     @SuppressWarnings("FutureReturnValueIgnored")
     public void write(ChannelHandlerContext ctx, Object msg, ChannelPromise promise) {
-        Class<?> msgClass = msg.getClass();
         // modify message on way out to add headers if needed
-        if (msgClass == DefaultHttpResponse.class) {
-            handleDefaultHttpResponse((DefaultHttpResponse) msg, promise);
-            return;
-        }
-        else if (msgClass == DefaultFullHttpResponse.class) {
-            if (handleDefaultFullHttpResponse((DefaultFullHttpResponse) msg, promise)) {
-                return;
-            }
-            handleLastHttpContent(msg, promise);
-            return;
-        }
-        else if (msg == EMPTY_LAST_CONTENT || msgClass == DefaultLastHttpContent.class) {
-            handleLastHttpContent(msg, promise);
-            return;
-        }
-        else if (msgClass == DefaultHttpContent.class) {
-            handleDefaultHttContent((DefaultHttpContent) msg, promise);
-            return;
-        }
-        else if (msg instanceof HttpResponse) {
+        if (msg instanceof HttpResponse) {
             final HttpResponse response = (HttpResponse) msg;
             nonInformationalResponse = !isInformational(response);
             // Assume the response writer knows if they can persist or not and sets isKeepAlive on the response
@@ -420,22 +300,59 @@ final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable 
                 setKeepAlive(response, false);
             }
 
-            if (response.status().code() == HttpResponseStatus.CONTINUE.code()) {
+            if (response.status().equals(HttpResponseStatus.CONTINUE)) {
                 //"FutureReturnValueIgnored" this is deliberate
                 ctx.write(msg, promise);
                 return;
             }
         }
         if (msg instanceof LastHttpContent) {
-            handleLastHttpContent(msg, promise);
+            if (!shouldKeepAlive()) {
+                if (HttpServerOperations.log.isDebugEnabled()) {
+                    HttpServerOperations.log.debug(format(ctx.channel(), "Detected non persistent http " +
+                                    "connection, preparing to close"),
+                            pendingResponses);
+                }
+                ctx.write(msg, promise.unvoid())
+                        .addListener(this)
+                        .addListener(ChannelFutureListener.CLOSE);
+                return;
+            }
+
+            ctx.write(msg, promise.unvoid())
+                    .addListener(this);
+
+            if (!persistentConnection) {
+                return;
+            }
+
+            if (nonInformationalResponse) {
+                nonInformationalResponse = false;
+                pendingResponses -= 1;
+                if (HttpServerOperations.log.isDebugEnabled()) {
+                    HttpServerOperations.log.debug(format(ctx.channel(), "Decreasing pending responses, now {}"),
+                            pendingResponses);
+                }
+            }
+
+            if (pipelined != null && !pipelined.isEmpty()) {
+                if (HttpServerOperations.log.isDebugEnabled()) {
+                    HttpServerOperations.log.debug(format(ctx.channel(), "Draining next pipelined " +
+                                    "request, pending response count: {}, queued: {}"),
+                            pendingResponses, pipelined.size());
+                }
+                ctx.executor()
+                        .execute(this);
+            }
+            else {
+                ctx.read();
+            }
             return;
         }
         if (persistentConnection && pendingResponses == 0) {
             if (HttpServerOperations.log.isDebugEnabled()) {
-                HttpServerOperations.log.debug(
-                        format(ctx.channel(), "Dropped HTTP content, since response has been sent already: {}"),
-                        msg instanceof HttpObject ?
-                                httpMessageLogFactory.debug(HttpMessageArgProviderFactory.create(msg)) : msg);
+                HttpServerOperations.log.debug(format(ctx.channel(), "Dropped HTTP content, " +
+                        "since response has been sent already: {}"), toPrettyHexDump(msg));
             }
             ReferenceCountUtil.release(msg);
             promise.setSuccess();
@@ -451,118 +368,12 @@ final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable 
         ctx.write(msg, promise);
     }
 
-    @SuppressWarnings("FutureReturnValueIgnored")
-    boolean handleDefaultFullHttpResponse(DefaultFullHttpResponse response, ChannelPromise promise) {
-        nonInformationalResponse = !isInformational(response);
-        // Assume the response writer knows if they can persist or not and sets isKeepAlive on the response
-        boolean maxKeepAliveRequestsReached = maxKeepAliveRequests != -1 && HttpServerOperations.requestsCounter(ctx.channel()) == maxKeepAliveRequests;
-        if (maxKeepAliveRequestsReached || !isKeepAlive(response) || !isSelfDefinedMessageLength(response)) {
-            // No longer keep alive as the client can't tell when the message is done unless we close connection
-            pendingResponses = 0;
-            persistentConnection = false;
-        }
-        // Server might think it can keep connection alive, but we should fix response header if we know better
-        if (!shouldKeepAlive()) {
-            setKeepAlive(response, false);
-        }
-
-        if (response.status().code() == HttpResponseStatus.CONTINUE.code()) {
-            //"FutureReturnValueIgnored" this is deliberate
-            ctx.write(response, promise);
-            return true;
-        }
-        return false;
-    }
-
-    @SuppressWarnings("FutureReturnValueIgnored")
-    void handleDefaultHttContent(DefaultHttpContent msg, ChannelPromise promise) {
-        if (persistentConnection && pendingResponses == 0) {
-            if (HttpServerOperations.log.isDebugEnabled()) {
-                HttpServerOperations.log.debug(
-                        format(ctx.channel(), "Dropped HTTP content, since response has been sent already: {}"),
-                        httpMessageLogFactory.debug(HttpMessageArgProviderFactory.create(msg)));
-            }
-            msg.release();
-            promise.setSuccess();
-            return;
-        }
-        //"FutureReturnValueIgnored" this is deliberate
-        ctx.write(msg, promise);
-    }
-
-    @SuppressWarnings("FutureReturnValueIgnored")
-    void handleDefaultHttpResponse(DefaultHttpResponse response, ChannelPromise promise) {
-        nonInformationalResponse = !isInformational(response);
-        // Assume the response writer knows if they can persist or not and sets isKeepAlive on the response
-        boolean maxKeepAliveRequestsReached = maxKeepAliveRequests != -1 && HttpServerOperations.requestsCounter(ctx.channel()) == maxKeepAliveRequests;
-        if (maxKeepAliveRequestsReached || !isKeepAlive(response) || !isSelfDefinedMessageLength(response)) {
-            // No longer keep alive as the client can't tell when the message is done unless we close connection
-            pendingResponses = 0;
-            persistentConnection = false;
-        }
-        // Server might think it can keep connection alive, but we should fix response header if we know better
-        if (!shouldKeepAlive()) {
-            setKeepAlive(response, false);
-        }
-        //"FutureReturnValueIgnored" this is deliberate
-        ctx.write(response, promise);
-    }
-
-    @SuppressWarnings("FutureReturnValueIgnored")
-    void handleLastHttpContent(Object msg, ChannelPromise promise) {
-        finalizingResponse = true;
-
-        if (LAST_FLUSH_WHEN_NO_READ) {
-            needsFlush = !read;
-        }
-
-        if (!shouldKeepAlive()) {
-            if (HttpServerOperations.log.isDebugEnabled()) {
-                HttpServerOperations.log.debug(format(ctx.channel(), "Detected non persistent http " +
-                                "connection, preparing to close. Pending responses count: {}"),
-                        pendingResponses);
-            }
-            //"FutureReturnValueIgnored" this is deliberate
-            ctx.write(msg, promise.unvoid()).addListener(ChannelFutureListener.CLOSE);
-            return;
-        }
-
-        //"FutureReturnValueIgnored" this is deliberate
-        ctx.write(msg, promise);
-
-        if (!persistentConnection) {
-            return;
-        }
-
-        if (nonInformationalResponse) {
-            nonInformationalResponse = false;
-            pendingResponses -= 1;
-            if (HttpServerOperations.log.isDebugEnabled()) {
-                HttpServerOperations.log.debug(format(ctx.channel(), "Decreasing pending responses count: {}"),
-                        pendingResponses);
-            }
-        }
-
-        if (pipelined != null && !pipelined.isEmpty()) {
-            if (HttpServerOperations.log.isDebugEnabled()) {
-                HttpServerOperations.log.debug(format(ctx.channel(), "Draining next pipelined " +
-                                "HTTP request, pending responses count: {}, queued: {}"),
-                        pendingResponses, pipelined.size());
-            }
-            ctx.executor().execute(this);
-        }
-        else {
-            IdleTimeoutHandler.addIdleTimeoutHandler(ctx.pipeline(), idleTimeout);
-            ctx.read();
-        }
-    }
-
     @Override
     public void run() {
         Object next;
         HttpRequest nextRequest = null;
         while ((next = pipelined.peek()) != null) {
-            if (next instanceof HttpRequestHolder) {
+            if (next instanceof HttpRequest) {
                 if (nextRequest != null) {
                     return;
                 }
@@ -571,71 +382,56 @@ final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable 
                     return;
                 }
 
-                HttpRequestHolder holder = (HttpRequestHolder) next;
-                nextRequest = holder.request;
-
-                finalizingResponse = false;
-
-                if (LAST_FLUSH_WHEN_NO_READ) {
-                    ChannelOperations<?, ?> ops = ChannelOperations.get(ctx.channel());
-                    if (ops instanceof HttpServerOperations) {
-                        if (HttpServerOperations.log.isDebugEnabled()) {
-                            HttpServerOperations.log.debug(format(ctx.channel(), "Last HTTP packet was sent, terminating the channel"));
-                        }
-                        ((HttpServerOperations) ops).terminateInternal();
-                    }
-                }
+                nextRequest = (HttpRequest) next;
 
                 DecoderResult decoderResult = nextRequest.decoderResult();
                 if (decoderResult.isFailure()) {
-                    sendDecodingFailures(decoderResult.cause(), nextRequest, holder.timestamp, null, validateHeaders);
+                    sendDecodingFailures(decoderResult.cause(), nextRequest);
                     discard();
                     return;
                 }
 
-                HttpServerOperations ops;
-                ConnectionInfo connectionInfo = null;
-                try {
-                    connectionInfo = ConnectionInfo.from(
-                            nextRequest,
-                            secure,
-                            ctx.channel().localAddress(),
-                            remoteAddress,
-                            forwardedHeaderHandler);
-                    ops = new HttpServerOperations(Connection.from(ctx.channel()),
-                            listener,
-                            nextRequest,
-                            compressionOptions,
-                            compress,
-                            connectionInfo,
-                            cookieDecoder,
-                            cookieEncoder,
-                            formDecoderProvider,
-                            httpMessageLogFactory,
-                            false,
-                            mapHandle,
-                            readTimeout,
-                            requestTimeout,
-                            secure,
-                            holder.timestamp,
-                            validateHeaders);
-                }
-                catch (RuntimeException e) {
-                    holder.request.setDecoderResult(DecoderResult.failure(e.getCause() != null ? e.getCause() : e));
-                    sendDecodingFailures(e, holder.request, holder.timestamp, connectionInfo, validateHeaders);
-                    return;
-                }
+                HttpServerOperations ops = new HttpServerOperations(Connection.from(ctx.channel()),
+                        listener,
+                        nextRequest,
+                        compress,
+                        ConnectionInfo.from(ctx.channel(),
+                                nextRequest,
+                                secure,
+                                remoteAddress,
+                                forwardedHeaderHandler),
+                        cookieDecoder,
+                        cookieEncoder,
+                        formDecoderProvider,
+                        mapHandle,
+                        secure);
                 ops.bind();
                 listener.onStateChange(ops, ConnectionObserver.State.CONFIGURED);
-
-                pipelined.poll();
-                ctx.fireChannelRead(holder.request);
             }
-            else {
-                ctx.fireChannelRead(pipelined.poll());
-            }
+            ctx.fireChannelRead(pipelined.poll());
         }
         overflow = false;
+    }
+
+    @Override
+    public void operationComplete(ChannelFuture future) {
+        if (!future.isSuccess()) {
+            if (HttpServerOperations.log.isDebugEnabled()) {
+                HttpServerOperations.log.debug(format(future.channel(),
+                                "Sending last HTTP packet was not successful, terminating the channel"),
+                        future.cause());
+            }
+        }
+        else {
+            if (HttpServerOperations.log.isDebugEnabled()) {
+                HttpServerOperations.log.debug(format(future.channel(),
+                        "Last HTTP packet was sent, terminating the channel"));
+            }
+        }
+
+        IdleTimeoutHandler.addIdleTimeoutHandler(future.channel().pipeline(), idleTimeout);
+
+        HttpServerOperations.cleanHandlerTerminate(future.channel());
     }
 
     @Override
@@ -670,7 +466,7 @@ final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable 
      */
     static boolean isSelfDefinedMessageLength(HttpResponse response) {
         return isContentLengthSet(response) || isTransferEncodingChunked(response) || isMultipart(
-                response) || isInformational(response) || isNotModified(response) || isNoContent(response);
+                response) || isInformational(response) || isNotModified(response);
     }
 
     static boolean isInformational(HttpResponse response) {
@@ -678,12 +474,8 @@ final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable 
                 .codeClass() == HttpStatusClass.INFORMATIONAL;
     }
 
-    static boolean isNoContent(HttpResponse response) {
-        return HttpResponseStatus.NO_CONTENT.code() == response.status().code();
-    }
-
     static boolean isNotModified(HttpResponse response) {
-        return HttpResponseStatus.NOT_MODIFIED.code() == response.status().code();
+        return HttpResponseStatus.NOT_MODIFIED.equals(response.status());
     }
 
     static boolean isMultipart(HttpResponse response) {
@@ -696,13 +488,56 @@ final class HttpTrafficHandler extends ChannelDuplexHandler implements Runnable 
                 MULTIPART_PREFIX.length());
     }
 
-    static final class HttpRequestHolder {
-        final HttpRequest request;
-        final ZonedDateTime timestamp;
+    static final class IdleTimeoutHandler extends IdleStateHandler {
 
-        HttpRequestHolder(HttpRequest request) {
-            this.request = request;
-            this.timestamp = ZonedDateTime.now(ReactorNetty.ZONE_ID_SYSTEM);
+        final long idleTimeout;
+
+        IdleTimeoutHandler(long idleTimeout) {
+            super(idleTimeout, 0, 0, TimeUnit.MILLISECONDS);
+            this.idleTimeout = idleTimeout;
+        }
+
+        @Override
+        @SuppressWarnings("FutureReturnValueIgnored")
+        protected void channelIdle(ChannelHandlerContext ctx, IdleStateEvent evt) {
+            if (evt.state() == IdleState.READER_IDLE) {
+                if (HttpServerOperations.log.isDebugEnabled()) {
+                    HttpServerOperations.log.debug(format(ctx.channel(),
+                                    "Connection was idle for [{}ms], as per configuration the connection will be closed."),
+                            idleTimeout);
+                }
+                // FutureReturnValueIgnored is deliberate
+                ctx.close();
+            }
+            ctx.fireUserEventTriggered(evt);
+        }
+
+        static void addIdleTimeoutHandler(ChannelPipeline pipeline, @Nullable Duration idleTimeout) {
+            if (idleTimeout != null) {
+                String baseName = null;
+                if (pipeline.get(NettyPipeline.HttpCodec) != null) {
+                    baseName = NettyPipeline.HttpCodec;
+                }
+                else if (pipeline.get(NettyPipeline.H2CUpgradeHandler) != null) {
+                    baseName = NettyPipeline.H2CUpgradeHandler;
+                }
+                else {
+                    ChannelHandler httpServerCodec = pipeline.get(HttpServerCodec.class);
+                    if (httpServerCodec != null) {
+                        baseName = pipeline.context(httpServerCodec).name();
+                    }
+                }
+
+                pipeline.addBefore(baseName,
+                        NettyPipeline.IdleTimeoutHandler,
+                        new IdleTimeoutHandler(idleTimeout.toMillis()));
+            }
+        }
+
+        static void removeIdleTimeoutHandler(ChannelPipeline pipeline) {
+            if (pipeline.get(NettyPipeline.IdleTimeoutHandler) != null) {
+                pipeline.remove(NettyPipeline.IdleTimeoutHandler);
+            }
         }
     }
 }
